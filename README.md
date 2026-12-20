@@ -104,6 +104,17 @@ arduino-cli compile -b lgt8fx:avr:328 -u -p COM5 Firmware/SCOPEv2
 
 `Firmware/SCOPE` (v1) additionally needs [fix_fft](https://github.com/kosme/fix_fft) for the spectrum analyzer.
 
+### Beta firmware
+
+[`Firmware/beta`](Firmware/beta) holds firmware for testers, before it is released. Every
+folder there is built like the others and its `.hex` files come with every release
+(`SCOPEv2_beta.nano.hex` and so on), but the main download page does not offer them.
+
+- [`Firmware/beta/SCOPEv2_beta`](Firmware/beta/SCOPEv2_beta): the next v2 / v2.5 firmware,
+  v4.6 beta b1. It brings back the spectrum analyzer as `SPEC`, an input mode after `TUNER`,
+  and keeps the settings of `Firmware/SCOPEv2`, so you can switch between the two. See
+  [Firmware/beta/README.md](Firmware/beta/README.md).
+
 ## Documentation & links
 
 - 📄 [Quick Start Guide (PDF)](https://dl.modulove.de/module/scope/SCOPE_QuickStart.pdf)
