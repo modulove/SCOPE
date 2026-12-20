@@ -31,8 +31,8 @@ SCOPE is Modulove's adaptation of the [HAGIWO OLED oscilloscope](https://note.co
 - Available as panel + PCB kit, full DIY kit, or built module
 
 **Modes:** `LFO` scrolling view · `WAVE` triggered sweep · `TUNER` pitch and cents ·
-`GEN` function generator · `RND` random CV (rate + slew + range) · `CLK` clock pulse
-(BPM + gate) · `REF` fixed 1–4 V reference.
+`SPEC` spectrum analyzer (range + gain) · `GEN` function generator · `RND` random CV
+(rate + slew + range) · `CLK` clock pulse (BPM + gate) · `REF` fixed 1–4 V reference.
 The last four need a DAC and are hidden if none is fitted.
 
 `RND` is the one mode with three parameters, so its parameter bar has a fourth slot.
@@ -58,7 +58,7 @@ the four hardware profiles (display and encoder wiring); the splash shows the ac
 | Revision | PCB | Firmware folder | Modes |
 |---|---|---|---|
 | SCOPE v1 | black | [`Firmware/SCOPE`](Firmware/SCOPE) | Oscilloscope (LFO / WAVE / SHOT), Spectrum analyzer, Tuner |
-| SCOPE v2 | green | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | LFO, WAVE (triggered), TUNER |
+| SCOPE v2 | green | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | LFO, WAVE (triggered), TUNER, SPEC |
 | SCOPE v2.5 | colorful, LGT8F328P or Nano | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | as v2 + GEN, RND, CLK, REF |
 
 ### ⚠️ LGT8F328P boards: set the DAC solder jumper
