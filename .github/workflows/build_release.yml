@@ -44,39 +44,10 @@ jobs:
         with:
           submodules: recursive
 
-      # Fixed versions of the CLI, the platforms and the libraries, so a new release of one cannot
-      # change a firmware unnoticed. To update one, change its version here and check the build.
-      - name: Setup Arduino CLI
-        uses: arduino/setup-arduino-cli@v2.1.0
+      - name: Set up Arduino CLI, platforms and libraries
+        uses: ./.github/actions/setup-arduino
         with:
-          version: 1.6.0
-
-      - name: Install Arduino platform and libraries
-        env:
-          # Allows the --git-url install of fix_fft (not in the Arduino library index).
-          ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL: "true"
-        run: |
-          arduino-cli core update-index
-          arduino-cli core install arduino:avr@1.8.8
-          # --no-deps: the dependency (Adafruit BusIO) is listed with its version too.
-          arduino-cli lib install --no-deps \
-            "Adafruit BusIO@1.17.4" "Adafruit GFX Library@1.13.0" "Adafruit SSD1306@2.5.17" \
-            "Encoder@1.4.4"
-          arduino-cli lib install --git-url https://github.com/kosme/fix_fft.git#d3ebd219af3b3983d743447e48bb1c95534f9ea8
-
-      - name: Install LGT8F328P platform
-        if: startsWith(matrix.board, 'lgt8fx:')
-        env:
-          LGT8FX_INDEX: https://raw.githubusercontent.com/dbuezas/lgt8fx/master/package_lgt8fx_index.json
-        run: |
-          arduino-cli core update-index --additional-urls "$LGT8FX_INDEX"
-          arduino-cli core install lgt8fx:avr@2.0.7 --additional-urls "$LGT8FX_INDEX"
-
-      - name: Show toolchain
-        run: |
-          arduino-cli version
-          arduino-cli core list
-          arduino-cli lib list
+          lgt8fx: ${{ startsWith(matrix.board, 'lgt8fx:') }}
 
       - name: Compile sketch and rename output file for release
         working-directory: ./Firmware
@@ -101,8 +72,73 @@ jobs:
           path: ./Firmware/release/*.hex
           if-no-files-found: error
 
+  # Beta firmware for testers: every sketch folder in Firmware/beta (Firmware/beta/<name>/<name>.ino)
+  # is built for the same boards, with the same libraries and flags as the released firmware, and
+  # attached to every release as <name>.<board>.hex. The main download page does not link them.
+  # A new beta folder needs no change here.
+  build_beta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ["arduino:avr:nano", "arduino:avr:nano:cpu=atmega328old", "lgt8fx:avr:328"]
+        include:
+          - board: arduino:avr:nano
+            boardpath: nano
+          - board: arduino:avr:nano:cpu=atmega328old
+            boardpath: nanoOldBootloader
+          - board: lgt8fx:avr:328
+            boardpath: lgt8f328p
+
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Set up Arduino CLI, platforms and libraries
+        uses: ./.github/actions/setup-arduino
+        with:
+          lgt8fx: ${{ startsWith(matrix.board, 'lgt8fx:') }}
+
+      - name: Compile every beta and rename output files for release
+        working-directory: ./Firmware/beta
+        env:
+          BOARD: ${{ matrix.board }}
+          BOARDPATH: ${{ matrix.boardpath }}
+        run: |
+          mkdir -p ./release
+          found=0
+          for d in */; do
+            FIRMWARE="${d%/}"
+            [ -f "$FIRMWARE/$FIRMWARE.ino" ] || continue   # build/, release/ and other folders
+            # A beta named like a released firmware would replace its .hex in the release.
+            if [ -d "../$FIRMWARE" ]; then
+              echo "::error::Firmware/beta/$FIRMWARE has the name of a released firmware; rename the beta"
+              exit 1
+            fi
+            found=1
+            echo "::group::$FIRMWARE"
+            # Same flags as the released firmware (see build_scope).
+            arduino-cli compile -v -b "$BOARD" "$FIRMWARE" -e --output-dir="./build/$FIRMWARE/$BOARDPATH" --build-property "build.extra_flags=-DSSD1306_NO_SPLASH -DTWI_BUFFER_LENGTH=8"
+            cp "./build/$FIRMWARE/$BOARDPATH/$FIRMWARE.ino.hex" "./release/$FIRMWARE.$BOARDPATH.hex"
+            echo "::endgroup::"
+          done
+          if [ "$found" = 0 ]; then
+            echo "::error::No beta sketch found in Firmware/beta"
+            exit 1
+          fi
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-artifacts-beta-${{ matrix.boardpath }}
+          path: ./Firmware/beta/release/*.hex
+          if-no-files-found: error
+
   release:
-    needs: [build_scope]
+    needs: [build_scope, build_beta]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

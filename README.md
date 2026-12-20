@@ -31,8 +31,8 @@ SCOPE is Modulove's adaptation of the [HAGIWO OLED oscilloscope](https://note.co
 - Available as panel + PCB kit, full DIY kit, or built module
 
 **Modes:** `LFO` scrolling view · `WAVE` triggered sweep · `TUNER` pitch and cents ·
-`SPEC` spectrum analyzer (range + gain) · `GEN` function generator · `RND` random CV
-(rate + slew + range) · `CLK` clock pulse (BPM + gate) · `REF` fixed 1–4 V reference.
+`GEN` function generator · `RND` random CV (rate + slew + range) · `CLK` clock pulse
+(BPM + gate) · `REF` fixed 1–4 V reference.
 The last four need a DAC and are hidden if none is fitted.
 
 `RND` is the one mode with three parameters, so its parameter bar has a fourth slot.
@@ -58,7 +58,7 @@ the four hardware profiles (display and encoder wiring); the splash shows the ac
 | Revision | PCB | Firmware folder | Modes |
 |---|---|---|---|
 | SCOPE v1 | black | [`Firmware/SCOPE`](Firmware/SCOPE) | Oscilloscope (LFO / WAVE / SHOT), Spectrum analyzer, Tuner |
-| SCOPE v2 | green | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | LFO, WAVE (triggered), TUNER, SPEC |
+| SCOPE v2 | green | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | LFO, WAVE (triggered), TUNER |
 | SCOPE v2.5 | colorful, LGT8F328P or Nano | [`Firmware/SCOPEv2`](Firmware/SCOPEv2) | as v2 + GEN, RND, CLK, REF |
 
 ### ⚠️ LGT8F328P boards: set the DAC solder jumper
@@ -103,6 +103,17 @@ arduino-cli compile -b lgt8fx:avr:328 -u -p COM5 Firmware/SCOPEv2
 ```
 
 `Firmware/SCOPE` (v1) additionally needs [fix_fft](https://github.com/kosme/fix_fft) for the spectrum analyzer.
+
+### Beta firmware
+
+[`Firmware/beta`](Firmware/beta) holds firmware for testers, before it is released. Every
+folder there is built like the others and its `.hex` files come with every release
+(`SCOPEv2_beta.nano.hex` and so on), but the main download page does not offer them.
+
+- [`Firmware/beta/SCOPEv2_beta`](Firmware/beta/SCOPEv2_beta): the next v2 / v2.5 firmware,
+  v4.6 beta b1. It brings back the spectrum analyzer as `SPEC`, an input mode after `TUNER`,
+  and keeps the settings of `Firmware/SCOPEv2`, so you can switch between the two. See
+  [Firmware/beta/README.md](Firmware/beta/README.md).
 
 ## Documentation & links
 

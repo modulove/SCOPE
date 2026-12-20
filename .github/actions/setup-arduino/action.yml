@@ -1,0 +1,49 @@
+name: Set up Arduino CLI, platforms and libraries
+description: >
+  The Arduino CLI, the AVR platform and the libraries at fixed versions, so a new release of
+  one cannot change a firmware unnoticed (to update one, change its version here and check the
+  build), plus the LGT8F328P platform when asked for. Used by every build job.
+
+inputs:
+  lgt8fx:
+    description: Also install the LGT8F328P platform ("true" or "false")
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Arduino CLI
+      uses: arduino/setup-arduino-cli@v2.1.0
+      with:
+        version: 1.6.0
+
+    - name: Install Arduino platform and libraries
+      shell: bash
+      env:
+        # Allows the --git-url install of fix_fft (not in the Arduino library index).
+        ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL: "true"
+      run: |
+        arduino-cli core update-index
+        arduino-cli core install arduino:avr@1.8.8
+        # --no-deps: the dependency (Adafruit BusIO) is listed with its version too.
+        arduino-cli lib install --no-deps \
+          "Adafruit BusIO@1.17.4" "Adafruit GFX Library@1.13.0" "Adafruit SSD1306@2.5.17" \
+          "Encoder@1.4.4"
+        arduino-cli lib install --git-url https://github.com/kosme/fix_fft.git#d3ebd219af3b3983d743447e48bb1c95534f9ea8
+
+    - name: Install LGT8F328P platform
+      if: inputs.lgt8fx == 'true'
+      shell: bash
+      env:
+        LGT8FX_INDEX: https://raw.githubusercontent.com/dbuezas/lgt8fx/master/package_lgt8fx_index.json
+      run: |
+        arduino-cli core update-index --additional-urls "$LGT8FX_INDEX"
+        arduino-cli core install lgt8fx:avr@2.0.7 --additional-urls "$LGT8FX_INDEX"
+
+    - name: Show toolchain
+      shell: bash
+      run: |
+        arduino-cli version
+        arduino-cli core list
+        arduino-cli lib list
