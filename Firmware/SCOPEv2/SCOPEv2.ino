@@ -2,10 +2,10 @@
  * @file SCOPEv2.ino
  * @author Modulove
  * @brief Eurorack scope + Tuner + Function Generator
- * @version 4.5
+ * @version 4.6
  * @date 2025-02-15
  *
- * Modes: LFO / WAVE / TUNER / GEN / RND / CLK / REF (7 modes)
+ * Modes: LFO / WAVE / TUNER / SPEC / GEN / RND / CLK / REF (8 modes)
  *
  * v3.5: parameter bar underlines the slot under the cursor while browsing;
  *       the slot being edited stays inverted.
@@ -87,6 +87,26 @@
  *        On LGT8F the MCP4725 path is compiled out: that chip's documented
  *        wiring is the solder jumper cut to its own DAC on D4, and the I2C
  *        code cost more flash than the modes it would have displaced.
+ * v4.6:  SPEC - spectrum analyser, back without a library (SpectrumFFT.h): a
+ *        128-sample real FFT done in place in buffer[], Hann window, levels
+ *        in dB (0.75 dB per pixel), 63 bars over linear frequency, the
+ *        strongest one labelled with its interpolated frequency.
+ *          param1 = range 1..6, top frequency ~0.7 kHz .. ~22 kHz
+ *          param2 = gain 1..8 in 6 dB steps
+ *        SPEC is an input mode: it follows TUNER in the mode list and needs
+ *        no DAC. It got mode number 8, so the EEPROM slots of the other modes
+ *        stay where they were; its own slot (49..52) starts at range 4, G:1.
+ *        The display driver is now ScopeOLED.h (SPI only) instead of
+ *        Adafruit_SSD1306: the same bytes on the wire, but no I2C code (it
+ *        pulled the unused Wire library into the LGT8F build) and less
+ *        general drawing code - about 3 KB of flash on the LGT8F, 2.8 KB on
+ *        the ATmega328P. SSD1306_NO_SPLASH no longer matters for this sketch.
+ *        Fix: changing mode with the encoder saved the current parameters
+ *        into the slot of the mode being entered, so every mode took over
+ *        the settings of the previous one. They go to the mode being left now.
+ *        Fix: the first loop pass after power-up counted as an encoder step
+ *        (position started at -999), so the cursor moved, or the mode went
+ *        back one step when the slot had been saved while editing the mode.
  *
  * MODE_LFO: Continuous scrolling waveform. Trigger pin freezes a single capture.
  * MODE_WAVE: Triggered sweep, ISR-sampled. Cable in TRIGGER -> external edge
@@ -115,7 +135,8 @@
 #include <Encoder.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include "ScopeOLED.h"     // SSD1306 over SPI only (replaces Adafruit_SSD1306)
+#include "SpectrumFFT.h"   // 128-sample FFT in place in buffer[], no library
 
 // ================== Display ==================
 #define SCREEN_WIDTH  128
@@ -133,7 +154,7 @@
 #define V25_OLED_CS    10
 #define V25_OLED_CLK   13
 
-Adafruit_SSD1306 *display = nullptr;
+ScopeOLED *display = nullptr;
 bool isHWv25 = false;   // v2.5 display + DAC wiring
 bool encV25 = false;    // v2.5 encoder wiring (A2/A3 instead of D2/D4)
 uint8_t hwProfile = 0xFF;
@@ -159,12 +180,14 @@ Encoder *encoder = nullptr;
 #define OLED_ROT_ADDR             2
 #define MENUTIMER_DIR_ADDR        3
 #define EEPROM_MODE_ADDR          5
-#define EEPROM_PARAM_SELECT_ADDR 21   // 7 modes x 4 bytes = 28 bytes (21..48)
+#define EEPROM_PARAM_SELECT_ADDR 21   // 8 modes x 4 bytes = 32 bytes (21..52)
 #define EEPROM_CAL_OFFSET_ADDR   18  // int8_t
 #define EEPROM_CAL_GAIN_ADDR     19  // uint8_t (128=1.00x)
 #define EEPROM_HWPROFILE_ADDR    20  // 0..3 = forced profile, anything else = autodetect
 
-#define EEPROM_MAGIC_VALUE  0xAE   // 7 modes, 4 bytes each; hwProfile at 20 is left alone
+#define EEPROM_MAGIC_VALUE  0xAE   // 4 bytes per mode; hwProfile at 20 is left alone.
+                                   // SPEC's slot (49..52) is new: unset bytes read 0xFF
+                                   // and loadAllSettings() replaces them, so no reset
 
 // ================== Modes ==================
 #define MODE_LFO    1   // Merged LFO + SHOT (trigger = single capture)
@@ -174,7 +197,16 @@ Encoder *encoder = nullptr;
 #define MODE_RND    5   // random CV: rate + slew + range
 #define MODE_CLK    6   // BPM clock pulse
 #define MODE_REF    7   // fixed reference voltage
-#define NUM_MODES   7
+#define MODE_SPEC   8   // FFT spectrum. An input mode, listed after TUNER (modeOrder)
+#define NUM_MODES   8
+#define NUM_INPUT_MODES 4   // LFO, WAVE, TUNER, SPEC: offered without a DAC
+#define SPEC_RANGES 6       // SPEC param1: top frequency ~0.7 kHz .. ~22 kHz
+
+// Encoder order of the modes. SPEC got the next free number so the settings
+// slots of the DAC modes stay where they were in EEPROM.
+const uint8_t modeOrder[NUM_MODES] PROGMEM = {
+  MODE_LFO, MODE_WAVE, MODE_TUNER, MODE_SPEC, MODE_GEN, MODE_RND, MODE_CLK, MODE_REF
+};
 
 // ================== ADC / Capture Engine ==================
 #define ADC_BUFFER_SIZE 256
@@ -393,9 +425,10 @@ void runGeneratorMode(bool showParams);
 void runRandomMode(bool showParams);
 void runClockMode(bool showParams);
 void runRefMode(bool showParams);
+void runSpectrumMode(bool showParams);
 void drawParameterBar(bool showParams);
 void configMenu();
-void saveCurrentModeToRAM();
+void saveCurrentModeToRAM(uint8_t m = mode);
 void saveAllSettings();
 void loadAllSettings();
 void resetEEPROMDefaults();
@@ -658,16 +691,9 @@ void detectHardware() {
 }
 
 void initDisplay() {
-  if (isHWv25) {
-    SPI.begin();
-    SPI.setClockDivider(SPI_CLOCK_DIV2);
-    display = new Adafruit_SSD1306(SCREEN_WIDTH, SCREEN_HEIGHT,
-                                   &SPI, V25_OLED_DC, V25_OLED_RESET, V25_OLED_CS);
-  } else {
-    display = new Adafruit_SSD1306(SCREEN_WIDTH, SCREEN_HEIGHT,
-                                   V2_OLED_MOSI, V2_OLED_CLK, V2_OLED_DC, V2_OLED_RESET, V2_OLED_CS);
-  }
-  display->begin(SSD1306_SWITCHCAPVCC);
+  // v2.5: hardware SPI (V25_OLED_* pins), v2: bit-banged (V2_OLED_*), see ScopeOLED.h
+  display = new ScopeOLED(isHWv25);
+  display->begin();
   display->setRotation(oledRotation);
   display->clearDisplay();
   display->setTextSize(1);
@@ -762,6 +788,10 @@ void loadAllSettings() {
         modeSettings[m].param1 = constrain(modeSettings[m].param1, 1, 4);
         modeSettings[m].param2 = constrain(modeSettings[m].param2, 0, 40);
         break;
+      case MODE_SPEC:   // out of range = slot never written: range 4 (~5 kHz), gain 1
+        if (modeSettings[m].param1 < 1 || modeSettings[m].param1 > SPEC_RANGES) modeSettings[m].param1 = 4;
+        if (modeSettings[m].param2 < 1 || modeSettings[m].param2 > 8) modeSettings[m].param2 = 1;
+        break;
       case MODE_RND:
         modeSettings[m].param1 = constrain(modeSettings[m].param1, 1, 12);
         modeSettings[m].param2 = constrain(modeSettings[m].param2, 0, 20);
@@ -780,8 +810,8 @@ void loadAllSettings() {
   }
 }
 
-void saveCurrentModeToRAM() {
-  uint8_t idx = mode - 1;
+void saveCurrentModeToRAM(uint8_t m) {
+  uint8_t idx = m - 1;
   if (idx < NUM_MODES) { modeSettings[idx].param_select = param_select; modeSettings[idx].param1 = param1; modeSettings[idx].param2 = param2; modeSettings[idx].param3 = param3; }
 }
 
@@ -819,8 +849,8 @@ void setup() {
   if (menuTimer < 1 || menuTimer > 60) menuTimer = 5;
 
   uint8_t lastMode = EEPROM.read(EEPROM_MODE_ADDR);
-  mode = (lastMode >= MODE_LFO && lastMode <= MODE_GEN) ? lastMode : MODE_LFO;
-  if (mode > MODE_TUNER && !genAvailable) mode = MODE_LFO;  // GEN/RND/CLK/REF need the DAC
+  mode = (lastMode >= MODE_LFO && lastMode <= MODE_GEN) || lastMode == MODE_SPEC ? lastMode : MODE_LFO;
+  if (mode == MODE_GEN && !genAvailable) mode = MODE_LFO;  // GEN/RND/CLK/REF need the DAC
 
   initDisplay();
 
@@ -831,7 +861,7 @@ void setup() {
   display->print(F("SCOPE"));
   display->setTextSize(1);
   display->setCursor(16, 32);
-  display->print(F("Modulove v4.5"));
+  display->print(F("Modulove v4.6"));
   display->setCursor(0, 56);
   display->print(isHWv25 ? F("v2.5") : F("v2"));
   display->print(isLGT8F ? F(" LGT") : F(" 328"));
@@ -847,6 +877,10 @@ void setup() {
 
   TCCR2B = (TCCR2B & B11111000) | B00000001;
 
+  // The encoder already counts from 0: start from there, or the first loop
+  // pass sees a step from -999 (moves the cursor, or the mode when the slot
+  // was saved while editing it).
+  oldPosition = newPosition = encoderDirection * encoder->read();
   loadAllSettings();
   setupMode(mode);
 }
@@ -887,12 +921,14 @@ void loop() {
         if (param < 1) param = mx;
         if (param > mx) param = 1;
       } break;
-      case 1: {  // Mode rollover. GEN/RND/CLK need a DAC, so without one the
-                 // list stops at TUNER rather than offering silent modes.
-        uint8_t mmax = genAvailable ? NUM_MODES : MODE_TUNER;
-        mode += enc;
-        if (mode < 1) mode = mmax;
-        if (mode > mmax) mode = 1;
+      case 1: {  // Mode rollover in modeOrder. GEN/RND/CLK/REF need a DAC, so
+                 // without one the list stops after the input modes rather than
+                 // offering silent modes.
+        uint8_t n = genAvailable ? NUM_MODES : NUM_INPUT_MODES;
+        uint8_t pos = 0;
+        while (pos < NUM_MODES - 1 && pgm_read_byte(&modeOrder[pos]) != mode) pos++;
+        pos = (uint8_t)(pos + n + enc) % n;
+        mode = pgm_read_byte(&modeOrder[pos]);
       } break;
       case 2: { // Param1 rollover
         int16_t mn = 1, mx;
@@ -903,6 +939,7 @@ void loop() {
           case MODE_RND: mx = 12; break;            // rate
           case MODE_CLK: mn = 30; mx = 240; break;   // BPM
           case MODE_REF: mx = 4; break;              // volts
+          case MODE_SPEC: mx = SPEC_RANGES; break;   // frequency range
           default: mx = 8;
         }
         param1 += enc;
@@ -927,6 +964,7 @@ void loop() {
           case MODE_RND: mn = 0; mx = 20; break;     // slew
           case MODE_CLK: mn = 1; mx = 8; break;      // gate length
           case MODE_REF: mn = 0; mx = 40; break;     // trim, 20 = centre
+          case MODE_SPEC: mn = 1; mx = 8; break;     // gain, 6 dB steps
           default: mn = 1; mx = 1; break;
         }
         param2 += enc;
@@ -938,7 +976,7 @@ void loop() {
 
   if (old_mode != mode) {
     byte ps = param_select;
-    saveCurrentModeToRAM();
+    saveCurrentModeToRAM(old_mode);   // the mode being left (mode is the new one already)
     setupMode(mode);
     display->clearDisplay();
     if (ps == 1) param_select = 1;
@@ -952,6 +990,7 @@ void loop() {
     case MODE_LFO:   runLFOMode(sp);       break;
     case MODE_WAVE:  runWaveMode(sp);      break;
     case MODE_TUNER: runTunerMode(sp);     break;
+    case MODE_SPEC:  runSpectrumMode(sp);  return;  // sends a frame when one is drawn
     case MODE_GEN:   runGeneratorMode(sp); return;  // these handle their own display
     case MODE_RND:   runRandomMode(sp);    return;
     case MODE_CLK:   runClockMode(sp);     return;
@@ -983,6 +1022,10 @@ void setupMode(uint8_t m) {
       pinMode(FILTER_PIN, INPUT);
       smoothedFx10 = 0;
       tunerSampleRate = 2;
+      break;
+    case MODE_SPEC:
+      analogWrite(OFFSET_PIN, 127);
+      pinMode(FILTER_PIN, INPUT);
       break;
     case MODE_RND:
     case MODE_CLK:
@@ -1504,6 +1547,95 @@ void runRefMode(bool showParams) {
   display->display();
 }
 
+// ================== Spectrum ==================
+// 128 samples -> 63 bars of 2 px, 0.75 dB per pixel (SpectrumFFT.h: DC removed,
+// Hann window). Bin k sits at x = 2k, so x is linear frequency from 0 to the
+// range's top frequency (half the sample rate); the dotted lines mark quarters.
+//   param1 = range 1..6: top frequency ~0.7 kHz .. ~22 kHz, an octave per step
+//   param2 = gain 1..8 in 6 dB steps: at G:1 a full-scale sine reaches ~57 px
+// The strongest bar is labelled with its frequency, interpolated between bins.
+// Sample rate per range in Hz: ADC prescaler 128 with decimation 8/4/2/1 for
+// 1..4, then prescaler 64 and 32. A free-running conversion takes 13 ADC clocks
+// on the ATmega328P and ~22 on the LGT8F (see the tuner).
+#if IS_LGT8F
+const uint16_t specFs[SPEC_RANGES] PROGMEM = {1420, 2841, 5682, 11364, 22727, 45454};
+#else
+const uint16_t specFs[SPEC_RANGES] PROGMEM = {1202, 2404, 4808, 9615, 19231, 38462};
+#endif
+
+// "880Hz" below 1 kHz, "5.7k" from 1 kHz up
+void fmtHzK(char* b, uint16_t hz) {
+  if (hz < 1000) { b = fmtInt(b, hz); *b++ = 'H'; *b++ = 'z'; }
+  else { b = fmtDec1(b, (hz + 50) / 100); *b++ = 'k'; }
+  *b = '\0';
+}
+
+void runSpectrumMode(bool showParams) {
+  param  = constrain(param, 1, 3);
+  param1 = constrain(param1, 1, SPEC_RANGES);
+  param2 = constrain(param2, 1, 8);
+
+  static unsigned long lastFrame = 0, capStart = 0;
+
+  if (waveState == 0) {                      // a capture at most every 30 ms
+    if (millis() - lastFrame < 30) return;
+    uint8_t ps = 7, skip = 0;                // see specFs
+    if (param1 > 4) ps = 11 - param1; else skip = (8 >> (param1 - 1)) - 1;
+    // Ranges 1..3 (top <= ~2.8 kHz) switch in the input low-pass (FILTER_PIN
+    // low, ~2.7 kHz on the HAGIWO v1 front end) against aliasing, as the old
+    // spectrum mode did; the wider ranges need the full input bandwidth.
+    if (param1 <= 3) { pinMode(FILTER_PIN, OUTPUT); digitalWrite(FILTER_PIN, LOW); }
+    else pinMode(FILTER_PIN, INPUT);
+    startADCSampling(128, ps, skip, TRIG_NONE, false);
+    capStart = millis(); waveState = 1;
+    return;
+  }
+  if (capState != CAP_DONE) {                // the slowest range takes ~110 ms
+    if (millis() - capStart > 300) waveState = 0;
+    return;
+  }
+  waveState = 0; lastFrame = millis();
+  specCompute(buffer);                       // buffer[1..63] = levels, [0] = 0
+
+  display->clearDisplay();
+  uint8_t top = showParams ? 10 : 0;
+  int8_t off = 8 * param2 - 34;              // level -> bar height
+  for (uint8_t x = 32; x < 128; x += 32)
+    for (uint8_t y = top; y < 64; y += 4) display->drawPixel(x, y, WHITE);
+
+  uint8_t kp = 1;
+  for (uint8_t k = 1; k < 64; k++) {
+    int16_t h = (int16_t)buffer[k] + off;
+    if (h > 64 - top) h = 64 - top;
+    if (h > 0) display->fillRect(2 * k, 64 - h, 2, h, WHITE);
+    if (buffer[k] > buffer[kp]) kp = k;
+  }
+
+  // Frequency of the strongest bar: parabola through the three levels around
+  // it (log levels + Hann window = a close fit), in 1/16 bin
+  int16_t hp = (int16_t)buffer[kp] + off;
+  if (hp > 4) {
+    int16_t d = 0;
+    if (kp < 63) {
+      int16_t l = buffer[kp - 1], c = buffer[kp], r = buffer[kp + 1];
+      int16_t den = 2 * c - l - r;
+      if (den > 0) d = (r - l) * 8 / den;    // |d| <= 8: c is the maximum
+    }
+    char b[8];
+    fmtHzK(b, (uint16_t)(((uint32_t)(kp * 16 + d) * pgm_read_word(&specFs[param1 - 1])) >> 11));
+    int16_t w = 6 * (int16_t)strlen(b);
+    int16_t x = constrain(2 * kp + 1 - w / 2, 0, 128 - w);
+    int16_t y = 64 - constrain(hp, 0, 64 - top) - 9;
+    if (y < top) y = top;
+    display->setTextColor(WHITE, BLACK);     // readable over neighbouring bars
+    display->setCursor(x, y);
+    display->print(b);
+    display->setTextColor(WHITE);
+  }
+  if (showParams) drawParameterBar(true);
+  display->display();
+}
+
 // ================== Parameter Bar ==================
 // Navigation feedback:
 //   browsing (param_select == 0) -> slot under the cursor (param) is underlined
@@ -1533,6 +1665,7 @@ void drawParameterBar(bool showParams) {
     case MODE_RND:   display->print(F("RND"));  break;
     case MODE_CLK:   display->print(F("CLK"));  break;
     case MODE_REF:   display->print(F("REF"));  break;
+    case MODE_SPEC:  display->print(F("SPEC")); break;
   }
   barSlotEnd(1, 0);
 
@@ -1550,6 +1683,11 @@ void drawParameterBar(bool showParams) {
     case MODE_RND: display->print(F("R:")); display->print(param1); break;
     case MODE_CLK: display->print(param1); display->print(F("bpm")); break;
     case MODE_REF: display->print(param1); display->print('V'); break;
+    case MODE_SPEC: {   // top frequency of the range
+      char f[8];
+      fmtHzK(f, pgm_read_word(&specFs[constrain(param1, 1, SPEC_RANGES) - 1]) / 2);
+      display->print(f);
+    } break;
   }
   barSlotEnd(2, 36);
 
@@ -1570,7 +1708,7 @@ void drawParameterBar(bool showParams) {
     display->print(F("T:"));
     display->print((int8_t)param2 - 20);
     barSlotEnd(3, 78);
-  } else if (mode == MODE_RND || mode == MODE_CLK) {
+  } else if (mode == MODE_RND || mode == MODE_CLK || mode == MODE_SPEC) {
     barSlotBegin(3, 78);
     display->print(mode == MODE_RND ? F("S:") : F("G:"));
     display->print(param2);
